@@ -26,18 +26,33 @@ except ImportError:
     FCNTL_DISPONIBLE = False
 from werkzeug.utils import secure_filename
 from functools import wraps
-from apscheduler.schedulers.background import BackgroundScheduler
-import reportlab
-import openpyxl
-from google import genai
-import boto3
-# 🆕 Sauvegarde Cloudflare R2 (S3-compatible) : nécessite `pip install boto3` (ajouter à requirements.txt sur Render)
-try:
-    import boto3
-    from botocore.config import Config as BotoConfig
-    BOTO3_DISPONIBLE = True
-except ImportError:
-    BOTO3_DISPONIBLE = False
+# 🧠 ALLÈGEMENT RAM : `openpyxl`, `boto3`, `reportlab`, `genai` et `apscheduler` ne sont plus importés
+# au démarrage (chacun occupait plusieurs dizaines de Mo en permanence). Ils ne sont chargés qu'au
+# moment où une fonction en a réellement besoin :
+#   • genai       : jamais utilisé (l'IA passe par `requests`) → import supprimé
+#   • reportlab   : déjà importé localement dans chaque fonction d'export PDF
+#   • openpyxl    : proxy paresseux ci-dessous (le code existant `openpyxl.Workbook()` fonctionne tel quel)
+#   • boto3       : importé dans _client_r2() uniquement lors d'une sauvegarde/restauration R2
+#   • apscheduler : importé à la première utilisation de `scheduler` (voir plus bas)
+import importlib as _importlib_lazy, importlib.util as _importlib_util_lazy
+
+
+class _ModuleParesseux:
+    """Remplace `import nom` : le vrai module n'est importé qu'au premier accès à un attribut."""
+    def __init__(self, nom):
+        self.__dict__['_nom'] = nom
+        self.__dict__['_mod'] = None
+
+    def __getattr__(self, attr):
+        if self.__dict__['_mod'] is None:
+            self.__dict__['_mod'] = _importlib_lazy.import_module(self.__dict__['_nom'])
+        return getattr(self.__dict__['_mod'], attr)
+
+
+openpyxl = _ModuleParesseux('openpyxl')
+# 🆕 Sauvegarde Cloudflare R2 (S3-compatible) : nécessite `boto3` dans requirements.txt.
+# find_spec() vérifie seulement que le paquet est installé, SANS l'importer.
+BOTO3_DISPONIBLE = _importlib_util_lazy.find_spec('boto3') is not None
 # 🆕 Notifications Push (navigateur/téléphone) : nécessite `pip install pywebpush`
 # (ajouter "pywebpush" à requirements.txt pour que ça marche aussi sur Render)
 try:
@@ -575,9 +590,10 @@ def _signaler_modification():
     pour absorber les rafales de modifications rapprochées."""
     global _dernier_commit_signal_ts, _NOTIF_ETAT_DIRTY_TS
     _NOTIF_ETAT_DIRTY_TS = time.time()  # 🆕 registre notifications : à (re)synchroniser dans quelques secondes
-    if _SIGNAL_MODIF_SUPPRIME:
-        return  # commit interne au système de sauvegarde lui-même (ex: son propre log) : on ignore
-    _dernier_commit_signal_ts = time.time()
+    # ⛔ Les sauvegardes sont planifiées 3 fois par jour (SAUVEGARDE_CRENEAUX) : une écriture en
+    # base ne déclenche donc plus aucune sauvegarde (on ne note plus _dernier_commit_signal_ts).
+    # Seul le registre des notifications ci-dessus continue d'être signalé.
+    return
 
 
 def _envelopper_commit_avec_signal(conn):
@@ -7636,7 +7652,23 @@ def construire_message_test(parent_id, lang='both'):
 # n'est donc plus possible sans API. À la place, la page /whatsapp/rappels
 # affiche un badge "à traiter" pour les paiements en retard ; l'admin lance
 # lui-même l'assistant d'envoi quand il le souhaite.
-scheduler = BackgroundScheduler(timezone="Africa/Casablanca")
+class _PlanificateurParesseux:
+    """Proxy : le vrai BackgroundScheduler (et le module apscheduler) n'est créé qu'au premier
+    accès (get_job, add_job, start, running, timezone...). Aucun changement pour le code appelant."""
+    def __init__(self):
+        self.__dict__['_reel'] = None
+
+    def _obtenir(self):
+        if self.__dict__['_reel'] is None:
+            from apscheduler.schedulers.background import BackgroundScheduler
+            self.__dict__['_reel'] = BackgroundScheduler(timezone="Africa/Casablanca")
+        return self.__dict__['_reel']
+
+    def __getattr__(self, nom):
+        return getattr(self._obtenir(), nom)
+
+
+scheduler = _PlanificateurParesseux()
 # scheduler.add_job(
 #     envoyer_rappels_impayes,
 #     trigger='cron',
@@ -7965,6 +7997,8 @@ def _client_r2():
     secret_key = os.environ.get('CLOUDFLARE_R2_SECRET_ACCESS_KEY')
     if not (endpoint and access_key and secret_key):
         return None
+    import boto3                                   # 🧠 import à la demande (voir en-tête du fichier)
+    from botocore.config import Config as BotoConfig
     return boto3.client(
         's3',
         endpoint_url=endpoint,
@@ -8020,6 +8054,20 @@ def _purger_anciennes_sauvegardes_r2_par_age(client, bucket, prefixe_distant, jo
         pass  # la purge distante n'est pas critique pour la fiabilité de la sauvegarde
 
 
+def _liberer_memoire_apres(fonction):
+    """🧠 Décorateur : une fois la tâche de sauvegarde terminée, on libère tout de suite ce qu'elle a
+    alloué (client boto3, archives zip, tampons) au lieu d'attendre le ramasse-miettes automatique."""
+    @wraps(fonction)
+    def _enveloppe(*args, **kwargs):
+        try:
+            return fonction(*args, **kwargs)
+        finally:
+            import gc
+            gc.collect()
+    return _enveloppe
+
+
+@_liberer_memoire_apres
 def uploader_vers_cloudflare(chemin_fichier, prefixe_distant, type_log, garder_n_r2=None, garder_jours_r2=None):
     """Envoie un fichier local vers le bucket Cloudflare R2 configuré via variables d'environnement Render.
     La purge distante se fait soit par NOMBRE (`garder_n_r2`), soit par ÂGE en jours (`garder_jours_r2`) —
@@ -8087,6 +8135,7 @@ def _sauvegarder_manifeste_uploads(manifeste):
         print(f"  ⚠️  Échec écriture manifeste uploads local : {e}")
 
 
+@_liberer_memoire_apres
 def synchroniser_uploads_incrementiel():
     """Envoie vers Cloudflare R2 UNIQUEMENT les fichiers d'uploads nouveaux ou modifiés depuis
     le dernier passage (et supprime de R2 ceux qui n'existent plus localement). Ne doit jamais
@@ -8218,6 +8267,7 @@ def tache_backup_2min():
     uploader_vers_cloudflare(chemin, 'sauvegardes/2min', 'backup_2min', garder_jours_r2=1)
 
 
+@_liberer_memoire_apres
 def tache_sauvegarde_15h():
     """« sauvegarde_15h » : sauvegarde locale de school.db, chaque jour à 15h00 (mise à jour
     quotidienne, gardée comme filet de sécurité en plus des sauvegardes 30 min).
@@ -8425,14 +8475,14 @@ def tache_archiver_historique_trajets_24h():
 
 def tache_checkpoint_wal():
     """🔧 CORRECTIF "disk I/O error" (2026-09) : force un checkpoint WAL (TRUNCATE) toutes les
-    15 minutes, pour que school.db-wal soit régulièrement vidé dans school.db au lieu de grossir
+    3 heures, pour que school.db-wal soit régulièrement vidé dans school.db au lieu de grossir
     indéfiniment. Ne doit jamais faire planter l'appli : erreur journalisée puis ignorée."""
     try:
         conn = get_db()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.close()
     except Exception as e:
-        print(f"  ⚠️  Échec checkpoint WAL périodique (sans gravité, nouvel essai dans 15 min) : {e}")
+        print(f"  ⚠️  Échec checkpoint WAL périodique (sans gravité, nouvel essai au prochain passage) : {e}")
 
 
 # 🆕 Créneaux des sauvegardes planifiées : (identifiant, heure, minute) — fuseau Africa/Casablanca.
@@ -8478,9 +8528,14 @@ def demarrer_planificateur_sauvegardes():
     # (0 octet envoyé la plupart du temps) — remplace le renvoi complet de tous les uploads
     # dans le zip quotidien de 15h, qui reste désormais réservé à school.db (voir
     # tache_sauvegarde_15h). Voir synchroniser_uploads_incrementiel() pour le détail.
-    if not scheduler.get_job('sync_uploads_incremental'):
-        scheduler.add_job(synchroniser_uploads_incrementiel, trigger='interval', minutes=10,
-                           id='sync_uploads_incremental', next_run_time=maintenant + datetime.timedelta(minutes=2))
+    # 🧠 ALLÈGEMENT RAM : au lieu de scanner tous les uploads toutes les 10 min, la synchronisation
+    # ne passe plus que 3 fois par jour, 10 min après chaque envoi de sauvegarde (12h10, 16h40, 22h10).
+    for _id_creneau, _h, _m in SAUVEGARDE_CRENEAUX:
+        _id_sync = f'sync_uploads_{_id_creneau}'
+        _total_sync = _h * 60 + _m + 10
+        if not scheduler.get_job(_id_sync):
+            scheduler.add_job(synchroniser_uploads_incrementiel, trigger='cron',
+                               hour=(_total_sync // 60) % 24, minute=_total_sync % 60, id=_id_sync)
     # 🆕 Notifications automatiques transport (arrivée domicile élève + arrivée école) :
     # vérifiée toutes les 20 secondes pour rester réactif sans surcharger la base.
     if not scheduler.get_job('verifier_arrivees_transport'):
@@ -8501,7 +8556,7 @@ def demarrer_planificateur_sauvegardes():
     # Render au fil du temps) — c'est une cause fréquente d'erreurs disque qui n'apparaissent
     # qu'"au bout d'un moment" d'utilisation, jamais juste après un redémarrage.
     if not scheduler.get_job('checkpoint_wal'):
-        scheduler.add_job(tache_checkpoint_wal, trigger='interval', minutes=15,
+        scheduler.add_job(tache_checkpoint_wal, trigger='interval', hours=3,   # 🧠 était : toutes les 15 min
                            id='checkpoint_wal', next_run_time=maintenant + datetime.timedelta(minutes=5))
     if not scheduler.running:
         scheduler.start()
@@ -42368,7 +42423,7 @@ def export_paiements_excel():
 # 🩹 CORRECTIF : `cm` doit être importé au niveau du MODULE (pas seulement à l'intérieur de
 # export_bulletin_pdf) car les fonctions _bulletin_* ci-dessous sont définies au niveau module
 # et le résolvent donc dans les globals du module, pas dans les locals de la route appelante.
-from reportlab.lib.units import cm
+cm = 72.0 / 2.54   # = reportlab.lib.units.cm (évite d'importer reportlab au démarrage)
 
 _BULLETIN_NAVY = '#152341'
 _BULLETIN_NAVY_LIGHT = '#1F3358'
@@ -86338,6 +86393,7 @@ document.addEventListener('DOMContentLoaded', paiToggleFiltreTransport);
 })();
 </script>
 
+<script>window.__paiRowData = {{ rows_data | tojson }} || [];</script>
 {% if session.role == 'parent' %}
 <!-- 🆕 PARENT : « Portefeuille » — vue premium en cartes (idéale mobile) -->
 <style>
@@ -86392,7 +86448,7 @@ document.addEventListener('DOMContentLoaded', paiToggleFiltreTransport);
 <div class="pw" id="pw-root"></div>
 <script>
 (function(){
-  var rows = {{ rows_data | tojson }} || [];
+  var rows = window.__paiRowData || [];
   var root = document.getElementById('pw-root'); if(!root) return;
   function esc(v){ return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
   function fmt(n){ return (Number(n)||0).toLocaleString('fr-FR',{maximumFractionDigits:2}); }
@@ -86512,7 +86568,7 @@ document.addEventListener('DOMContentLoaded', paiToggleFiltreTransport);
 
   <script>
   (function(){
-    var paiRowData = {{ rows_data | tojson }};
+    var paiRowData = window.__paiRowData || [];
     var paiCycle = {{ cycle | tojson }};
     var paiIsEnseignants = (paiCycle === 'Enseignants');
     var paiTotals = {
@@ -114366,9 +114422,12 @@ def jeu_defis_cron():
 _DEFI_CRON_DERNIER = [0.0]
 
 
+DEFIS_CRON_HEURES = '8,17'   # 🧠 2 passages par jour (8h00 et 17h00, fuseau Africa/Casablanca) — modifiable ici
+
+
 def _defi_cron_leger():
-    """Même traitement, déclenché à l'ouverture des pages (au plus 1 fois / minute) : fonctionne même sans planificateur."""
-    if time.time() - _DEFI_CRON_DERNIER[0] > 60:
+    """Même traitement, déclenché à l'ouverture des pages (au plus 1 fois / 12 h) : fonctionne même sans planificateur."""
+    if time.time() - _DEFI_CRON_DERNIER[0] > 12 * 3600:
         _DEFI_CRON_DERNIER[0] = time.time()
         jeu_defis_cron()
 
@@ -114376,10 +114435,10 @@ def _defi_cron_leger():
 try:
     if _CE_WORKER_GERE_LE_PLANIFICATEUR:
         if not scheduler.get_job('jeu_defis_cron'):
-            scheduler.add_job(jeu_defis_cron, trigger='interval', minutes=5, id='jeu_defis_cron')
+            scheduler.add_job(jeu_defis_cron, trigger='cron', hour=DEFIS_CRON_HEURES, minute=0, id='jeu_defis_cron')
         if not scheduler.running:
             scheduler.start()
-        print("  🎯  Défis Parent-Enfant : publication programmée + rappels de date limite (toutes les 5 min).")
+        print("  🎯  Défis Parent-Enfant : publication programmée + rappels de date limite (2 fois par jour : 8h et 17h).")
 except Exception as _e:
     print(f"  ⚠️  Défis Parent-Enfant non planifiés : {_e}")
 
